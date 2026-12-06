@@ -296,6 +296,7 @@ _nvidia_clients = [
         base_url="https://api.z.ai/api/paas/v4/",
         api_key=key,
         max_retries=0,  # SDK ራሱ እንደገና እንዳይሞክር — ኮዱ ራሱ rotation ያደርጋል
+        timeout=60,
     ) for key in MISTRAL_API_KEYS
 ] if MISTRAL_API_KEYS else []
 
@@ -330,6 +331,7 @@ NVIDIA_MAX_WAIT_SECONDS = 120
 NVIDIA_HEALTH_RECHECK_INTERVAL = 7 * 60
 
 _nvidia_lock = asyncio.Lock()
+_zai_key_locks = defaultdict(asyncio.Lock)  # key idx -> በአንድ ጊዜ አንድ ጥሪ ብቻ (Z.ai free: 1 concurrent)
 _nvidia_call_times = defaultdict(deque)
 _nvidia_blocked_until = {}
 _nvidia_health_task_started = False
@@ -490,21 +492,22 @@ async def _call_nvidia_with_rotation(image_base64: str, prompt: str) -> str:
 
         model = _mistral_pick_model(MISTRAL_VISION_MODELS)
         try:
-            response = await asyncio.to_thread(
-                lambda c=client, m=model: c.chat.completions.create(
-                    model=m,
-                    messages=[{
-                        "role": "user",
-                        "content": [
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"}},
-                            {"type": "text", "text": prompt},
-                        ],
-                    }],
-                    max_tokens=600,
-                    temperature=0.1,
-                    extra_body={"thinking": {"type": "disabled"}},
+            async with _zai_key_locks[idx]:
+                response = await asyncio.to_thread(
+                    lambda c=client, m=model: c.chat.completions.create(
+                        model=m,
+                        messages=[{
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"}},
+                                {"type": "text", "text": prompt},
+                            ],
+                        }],
+                        max_tokens=600,
+                        temperature=0.1,
+                        extra_body={"thinking": {"type": "disabled"}},
+                    )
                 )
-            )
             _nvidia_clear_blocked(idx)
             _u = getattr(response, "usage", None)
             if _u:
@@ -568,15 +571,16 @@ async def _call_mistral_text_with_rotation(messages: list, max_tokens: int = 400
 
         model = _mistral_pick_model(MISTRAL_TEXT_MODELS)
         try:
-            response = await asyncio.to_thread(
-                lambda c=client, m=model: c.chat.completions.create(
-                    model=m,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=0.1,
-                    extra_body={"thinking": {"type": "disabled"}},
+            async with _zai_key_locks[idx]:
+                response = await asyncio.to_thread(
+                    lambda c=client, m=model: c.chat.completions.create(
+                        model=m,
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        temperature=0.1,
+                        extra_body={"thinking": {"type": "disabled"}},
+                    )
                 )
-            )
             _nvidia_clear_blocked(idx)
             _u = getattr(response, "usage", None)
             if _u:
@@ -1577,13 +1581,21 @@ JSON object below, starting with {{ and ending with }}.
         if parsed.get("type") != "lottery":
             return {"result": None, "confidence": 100, "not_lottery": True}
 
+        def _to_int(v):
+            # GLM ሲያነብ አንዳንዴ የአማርኛ ተከታታይ ፊደል ("nz99") ያያይዛል — ቁጥሩን ብቻ ወስድ
+            return int(re.sub(r"\D", "", str(v)))
+
         result = {}
-        if parsed.get("first") is not None:
-            result[1] = int(parsed["first"])
-        if parsed.get("second") is not None:
-            result[2] = int(parsed["second"])
-        if parsed.get("third") is not None:
-            result[3] = int(parsed["third"])
+        try:
+            if parsed.get("first") is not None:
+                result[1] = _to_int(parsed["first"])
+            if parsed.get("second") is not None:
+                result[2] = _to_int(parsed["second"])
+            if parsed.get("third") is not None:
+                result[3] = _to_int(parsed["third"])
+        except (TypeError, ValueError) as e:
+            logger.warning(f"[Winner] {provider_name} returned non-numeric ticket value ({e})")
+            return None
         if not result:
             return None
 
