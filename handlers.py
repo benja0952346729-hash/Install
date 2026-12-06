@@ -615,18 +615,23 @@ async def _call_mistral_text_with_rotation(messages: list, max_tokens: int = 400
     raise RuntimeError(f"All Mistral text keys exhausted after {max_attempts} attempts: {last_error}")
 
 
+# Z.ai free text model (glm-4.7-flash) ሁልጊዜ 429 (code 1302) ይመታል → SMS ትንተና 6+ ሰከንድ ይዘገያል።
+# False = text ትንተና በቀጥታ ወደ Groq ይሄዳል (Z.ai ለፎቶ ብቻ)። ወደ Z.ai ለመመለስ True አድርግ።
+TEXT_USE_ZAI = False
+
+
 async def _call_text_ai_mistral_then_groq(messages: list, max_tokens: int = 400) -> str:
     """
     Mistral primary → Groq fallback (Groq ጥቅም ላይ የሚውለው Mistral pool ራሱ
     ሙሉ በሙሉ ሲያልቅ/rate-limit ሲመታ/error ሲሰጥ ብቻ ነው)። parse_sms(),
     URL-receipt parsing, እና Amharic description ሁሉ ይህንኑ ይጠቀማሉ።
     """
-    if _nvidia_clients:
+    if TEXT_USE_ZAI and _nvidia_clients:
         try:
             return await _call_mistral_text_with_rotation(messages, max_tokens=max_tokens)
         except Exception as e:
             logger.warning(f"[TextAI] Mistral exhausted/failed — falling back to Groq: {e}")
-    else:
+    elif TEXT_USE_ZAI:
         logger.warning("[TextAI] No Mistral keys configured — using Groq directly")
 
     return await _call_groq_with_rotation(messages, max_tokens=max_tokens)
@@ -1017,7 +1022,26 @@ async def fetch_payment_data_from_url(url: str) -> Optional[dict]:
 # SMS WEBHOOK
 # ============================================================
 
+_sms_bg_tasks = set()  # background tasks እንዳይጠፉ reference ይይዛል
+
+
 async def handle_sms_webhook(raw_sms: str, bot=None, nekay_cb=None, group_id: int = None) -> dict:
+    """ለ SMS Forwarder መተግበሪያ ወዲያውኑ መልስ ይሰጣል (timeout እንዳይሆን)፤
+    ትክክለኛው ሥራ (_handle_sms_webhook_impl) በጀርባ ይሮጣል። bot.py አይቀየርም።"""
+    async def _run():
+        try:
+            result = await _handle_sms_webhook_impl(raw_sms, bot=bot, nekay_cb=nekay_cb, group_id=group_id)
+            logger.info(f"[SMS] processed: {result}")
+        except Exception as e:
+            logger.error(f"[SMS] background error: {e}", exc_info=True)
+
+    _task = asyncio.create_task(_run())
+    _sms_bg_tasks.add(_task)
+    _task.add_done_callback(_sms_bg_tasks.discard)
+    return {"success": True, "queued": True}
+
+
+async def _handle_sms_webhook_impl(raw_sms: str, bot=None, nekay_cb=None, group_id: int = None) -> dict:
     logger.info(f"[SMS] Received: {raw_sms}")
 
     parsed = await parse_sms(raw_sms)
