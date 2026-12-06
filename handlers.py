@@ -1598,6 +1598,9 @@ JSON object below, starting with {{ and ending with }}.
             return None
         if not result:
             return None
+        if any(not (1 <= n <= 100) for n in result.values()):
+            logger.warning(f"[Winner] {provider_name} returned out-of-range ticket number(s) {result} — rejecting")
+            return None
 
         try:
             confidence = int(parsed.get("confidence", 0))
