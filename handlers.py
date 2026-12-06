@@ -286,14 +286,14 @@ def _get_jina_key() -> str:
 # ============================================================
 
 try:
-    from config import MISTRAL_API_KEYS
+    from config import ZAI_API_KEYS as MISTRAL_API_KEYS
 except ImportError:
     MISTRAL_API_KEYS = []
 
 _nvidia_index = 0
 _nvidia_clients = [
     OpenAI(
-        base_url="https://api.mistral.ai/v1",
+        base_url="https://api.z.ai/api/paas/v4/",
         api_key=key,
         max_retries=0,  # SDK ራሱ እንደገና እንዳይሞክር — ኮዱ ራሱ rotation ያደርጋል
     ) for key in MISTRAL_API_KEYS
@@ -301,7 +301,7 @@ _nvidia_clients = [
 
 # Models are tried in order. If one returns 403 tier_not_allowed (or 404), it is
 # skipped for MISTRAL_MODEL_SKIP_SECONDS and the next one is used automatically.
-MISTRAL_VISION_MODELS = ["ministral-14b-2512", "ministral-8b-2512", "mistral-small-2603"]
+MISTRAL_VISION_MODELS = ["glm-4.6v-flash"]
 MISTRAL_VISION_MODEL = MISTRAL_VISION_MODELS[0]  # (used by health-check ping)
 MISTRAL_MODEL_SKIP_SECONDS = 3600
 _mistral_bad_models = {}  # model -> time when it was marked not-allowed
@@ -502,6 +502,7 @@ async def _call_nvidia_with_rotation(image_base64: str, prompt: str) -> str:
                     }],
                     max_tokens=600,
                     temperature=0.1,
+                    extra_body={"thinking": {"type": "disabled"}},
                 )
             )
             _nvidia_clear_blocked(idx)
@@ -544,7 +545,7 @@ async def _call_nvidia_with_rotation(image_base64: str, prompt: str) -> str:
 # calls above (_get_available_nvidia_client) since it's the same provider —
 # just without an image in the payload. Groq is now only a fallback here,
 # used ONLY when the Mistral pool itself is exhausted/rate-limited/erroring.
-MISTRAL_TEXT_MODELS = ["ministral-14b-2512", "ministral-8b-2512", "mistral-small-2603"]
+MISTRAL_TEXT_MODELS = ["glm-4.7-flash"]
 MISTRAL_TEXT_MODEL = MISTRAL_TEXT_MODELS[0]
 
 
@@ -573,6 +574,7 @@ async def _call_mistral_text_with_rotation(messages: list, max_tokens: int = 400
                     messages=messages,
                     max_tokens=max_tokens,
                     temperature=0.1,
+                    extra_body={"thinking": {"type": "disabled"}},
                 )
             )
             _nvidia_clear_blocked(idx)
