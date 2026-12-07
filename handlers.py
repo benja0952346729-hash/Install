@@ -11,7 +11,6 @@ from typing import Optional
 from config import BOT_TOKEN, GROUP_CHAT_ID, GROQ_API_KEYS, NVIDIA_API_KEYS, JINA_API_KEYS
 import httpx
 from groq import Groq
-from openai import OpenAI
 from database import (
     save_sms_payment,
     save_screenshot_payment,
@@ -278,362 +277,19 @@ def _get_jina_key() -> str:
 
 
 # ============================================================
-# MISTRAL KEY ROTATION  (replaces NVIDIA for vision — same rotation/
-# rate-limit/health-check structure as before, just pointed at a
-# different provider + model. NVIDIA_API_KEYS/config left untouched
-# elsewhere in case it's still referenced; this pool reads
-# MISTRAL_API_KEYS instead.)
+# Z.ai / Mistral ኮድ ተወግዷል — የፎቶ ንባብ አሁን Gemma 4 ነው (ከታች "GEMMA 4" ክፍል)።
+# bot.py ይህን ተግባር ስለሚጠራ ባዶ (no-op) ሆኖ ይቆያል።
 # ============================================================
 
-try:
-    from config import ZAI_API_KEYS as MISTRAL_API_KEYS
-except ImportError:
-    MISTRAL_API_KEYS = []
-
-_nvidia_index = 0
-_nvidia_clients = [
-    OpenAI(
-        base_url="https://api.z.ai/api/paas/v4/",
-        api_key=key,
-        max_retries=0,  # SDK ራሱ እንደገና እንዳይሞክር — ኮዱ ራሱ rotation ያደርጋል
-        timeout=60,
-    ) for key in MISTRAL_API_KEYS
-] if MISTRAL_API_KEYS else []
-
-# Models are tried in order. If one returns 403 tier_not_allowed (or 404), it is
-# skipped for MISTRAL_MODEL_SKIP_SECONDS and the next one is used automatically.
-MISTRAL_VISION_MODELS = ["glm-4.6v-flash"]
-MISTRAL_VISION_MODEL = MISTRAL_VISION_MODELS[0]  # (used by health-check ping)
-MISTRAL_MODEL_SKIP_SECONDS = 3600
-_mistral_bad_models = {}  # model -> time when it was marked not-allowed
-
-
-def _mistral_pick_model(models: list) -> str:
-    now = time.time()
-    for m in models:
-        if now - _mistral_bad_models.get(m, 0) > MISTRAL_MODEL_SKIP_SECONDS:
-            return m
-    raise RuntimeError("No Mistral model allowed for this key/tier")
-
-
-def _mistral_is_tier_error(e) -> bool:
-    t = str(e).lower()
-    return ("tier_not_allowed" in t or "not available in your subscription" in t
-            or "error code: 403" in t or "error code: 404" in t)
-
-NVIDIA_RPM_LIMIT = 25  # ministral-14b = 0.5 RPS = 30/min; 25 leaves headroom (vision + text share this limiter)
-NVIDIA_WINDOW_SECONDS = 60
-# ministral-14b = 0.5 req/sec → at least 2.1s between call STARTS per key.
-# Photos that arrive together are queued and processed one by one.
-NVIDIA_MIN_INTERVAL = 2.1
-_nvidia_next_slot = defaultdict(float)  # key idx -> earliest time the next call may start
-NVIDIA_MAX_WAIT_SECONDS = 120
-NVIDIA_HEALTH_RECHECK_INTERVAL = 7 * 60
-
-_nvidia_lock = asyncio.Lock()
-_zai_key_locks = defaultdict(asyncio.Lock)  # key idx -> በአንድ ጊዜ አንድ ጥሪ ብቻ (Z.ai free: 1 concurrent)
-_nvidia_call_times = defaultdict(deque)
-_nvidia_blocked_until = {}
-_nvidia_health_task_started = False
-
-
-def _get_nvidia_client():
-    global _nvidia_index
-    if not _nvidia_clients:
-        raise RuntimeError("MISTRAL_API_KEYS ያልተቀመጠ!")
-    client = _nvidia_clients[_nvidia_index]
-    _nvidia_index = (_nvidia_index + 1) % len(_nvidia_clients)
-    return client
-
-
-def _nvidia_prune_window(idx: int, now: float):
-    q = _nvidia_call_times[idx]
-    while q and now - q[0] > NVIDIA_WINDOW_SECONDS:
-        q.popleft()
-
-
-async def _get_available_nvidia_client(max_wait: int = NVIDIA_MAX_WAIT_SECONDS):
-    """Pick a key and reserve a time-slot on it. Calls to the same key are spaced
-    NVIDIA_MIN_INTERVAL seconds apart, so photos arriving together are queued and
-    processed one by one instead of all hitting Mistral at once (→ 429)."""
-    global _nvidia_index
-    deadline = time.time() + max_wait
-
-    while True:
-        chosen = None  # (idx, delay)
-        soonest_free_at = None
-
-        async with _nvidia_lock:
-            now = time.time()
-            for _ in range(len(_nvidia_clients)):
-                idx = _nvidia_index
-                _nvidia_index = (_nvidia_index + 1) % len(_nvidia_clients)
-
-                _nvidia_prune_window(idx, now)
-                q = _nvidia_call_times[idx]
-
-                if len(q) < NVIDIA_RPM_LIMIT:
-                    slot = max(now, _nvidia_next_slot[idx] + NVIDIA_MIN_INTERVAL)
-                    if slot - now <= max_wait:
-                        _nvidia_next_slot[idx] = slot
-                        q.append(slot)
-                        chosen = (idx, slot - now)
-                        break
-                    key_free_at = slot
-                else:
-                    key_free_at = q[0] + NVIDIA_WINDOW_SECONDS
-
-                if soonest_free_at is None or key_free_at < soonest_free_at:
-                    soonest_free_at = key_free_at
-
-        if chosen is not None:
-            idx, delay = chosen
-            if delay > 0.05:
-                logger.info(f"[Mistral] queued — waiting {delay:.1f}s for key #{idx+1} slot")
-                await asyncio.sleep(delay)
-            return _nvidia_clients[idx], idx
-
-        now = time.time()
-        if now >= deadline:
-            raise RuntimeError("All Mistral keys are at their rate limit — timed out waiting")
-
-        wait_time = max(0.5, (soonest_free_at or now + 1) - now)
-        wait_time = min(wait_time, deadline - now, 5)
-        logger.info(f"[Mistral] ሁሉም keys busy — {wait_time:.1f}s እየጠበቅን...")
-        await asyncio.sleep(wait_time)
-
-
-def _nvidia_mark_blocked(idx: int):
-    _nvidia_blocked_until[idx] = time.time()
-
-
-def _nvidia_clear_blocked(idx: int):
-    _nvidia_blocked_until.pop(idx, None)
-
-
-async def _background_recheck_blocked_nvidia_keys():
-    while True:
-        try:
-            await asyncio.sleep(NVIDIA_HEALTH_RECHECK_INTERVAL)
-
-            for idx in list(_nvidia_blocked_until.keys()):
-                if idx >= len(_nvidia_clients):
-                    _nvidia_blocked_until.pop(idx, None)
-                    continue
-
-                client = _nvidia_clients[idx]
-                try:
-                    await asyncio.to_thread(
-                        lambda c=client: c.chat.completions.create(
-                            model=MISTRAL_VISION_MODEL,
-                            messages=[{"role": "user", "content": "ping"}],
-                            max_tokens=1,
-                        )
-                    )
-                    _nvidia_clear_blocked(idx)
-                    async with _nvidia_lock:
-                        _nvidia_call_times[idx].clear()
-                    logger.info(f"[Mistral Health] Key {idx} ነፃ ሆኗል — ወደ rotation ተመለሰ")
-                except Exception as e:
-                    err_str = str(e).lower()
-                    if "rate" in err_str or "429" in err_str or "limit" in err_str:
-                        logger.info(f"[Mistral Health] Key {idx} ገና busy — {NVIDIA_HEALTH_RECHECK_INTERVAL//60} ደቂቃ ይጠብቅ")
-                        _nvidia_mark_blocked(idx)
-                    else:
-                        logger.warning(f"[Mistral Health] Key {idx} non-rate error during recheck: {e}")
-        except Exception as loop_err:
-            logger.error(f"[Mistral Health] background loop error: {loop_err}", exc_info=True)
-
-
 def ensure_nvidia_health_task_started():
-    global _nvidia_health_task_started
-    if _nvidia_health_task_started or not _nvidia_clients:
-        return
-    _nvidia_health_task_started = True
-    try:
-        asyncio.create_task(_background_recheck_blocked_nvidia_keys())
-        logger.info("[Mistral Health] background recheck task started")
-    except RuntimeError:
-        _nvidia_health_task_started = False
-
-
-def _log_mistral_limit_info(e, label: str):
-    """429 ሲመጣ Mistral የላከውን rate-limit headers እና body ሎግ ላይ አሳይ።"""
-    try:
-        resp = getattr(e, "response", None)
-        if resp is None:
-            logger.warning(f"[{label}] 429 (no response object): {e}")
-            return
-        info = {
-            k: v for k, v in resp.headers.items()
-            if "ratelimit" in k.lower() or k.lower() == "retry-after"
-        }
-        logger.warning(f"[{label}] 429 headers={info} body={resp.text[:300]}")
-    except Exception as ex:
-        logger.warning(f"[{label}] could not read limit info: {ex}")
-
-
-async def _call_nvidia_with_rotation(image_base64: str, prompt: str) -> str:
-    total_keys = len(_nvidia_clients)
-    if total_keys == 0:
-        raise RuntimeError("MISTRAL_API_KEYS ያልተቀመጠ!")
-
-    max_attempts = total_keys * 3 + len(MISTRAL_VISION_MODELS)
-    last_error = None
-    last_limited_idx = None
-
-    for attempt in range(max_attempts):
-        try:
-            client, idx = await _get_available_nvidia_client()
-        except RuntimeError as e:
-            logger.warning(f"[Mistral] {e} — retrying once more after short wait")
-            await asyncio.sleep(2)
-            continue
-
-        model = _mistral_pick_model(MISTRAL_VISION_MODELS)
-        try:
-            async with _zai_key_locks[idx]:
-                response = await asyncio.to_thread(
-                    lambda c=client, m=model: c.chat.completions.create(
-                        model=m,
-                        messages=[{
-                            "role": "user",
-                            "content": [
-                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_base64}"}},
-                                {"type": "text", "text": prompt},
-                            ],
-                        }],
-                        max_tokens=600,
-                        temperature=0.1,
-                        extra_body={"thinking": {"type": "disabled"}},
-                    )
-                )
-            _nvidia_clear_blocked(idx)
-            _u = getattr(response, "usage", None)
-            if _u:
-                logger.info(f"[Mistral] tokens used: total={_u.total_tokens}")
-            raw = response.choices[0].message.content or ""
-            text = raw.strip()
-            logger.info(f"[Mistral] raw response (key {idx+1}): {raw[:300]!r}")
-            if not text:
-                logger.warning(f"[Mistral] Key #{idx+1} returned empty content — attempt {attempt+1}/{max_attempts}")
-                last_limited_idx = idx
-                continue
-            if last_limited_idx is not None and last_limited_idx != idx:
-                logger.info(f"[Mistral] 🔄 Rotated: Key #{last_limited_idx+1} → Key #{idx+1}")
-            logger.info(f"[Mistral] ✅ Key #{idx+1}/{total_keys} used ({model})")
-            return text
-        except Exception as e:
-            last_error = e
-            err_str = str(e).lower()
-            if "rate" in err_str or "429" in err_str or "limit" in err_str:
-                _log_mistral_limit_info(e, "Mistral")
-                logger.warning(f"[Mistral] Key #{idx+1} rate limited — attempt {attempt+1}/{max_attempts}")
-                _nvidia_mark_blocked(idx)
-                last_limited_idx = idx
-                continue
-            if _mistral_is_tier_error(e):
-                logger.warning(f"[Mistral] model {model} not allowed — skipping it, trying next: {e}")
-                _mistral_bad_models[model] = time.time()
-                continue
-            logger.error(f"[Mistral] Non-rate error: {e}")
-            raise
-
-    raise RuntimeError(f"All Mistral keys exhausted after {max_attempts} attempts: {last_error}")
-
-
-# Mistral text-only model — used for SMS parsing / URL-receipt parsing /
-# Amharic descriptions (Mistral has noticeably better Amharic quality than
-# Groq's qwen3.6-27b). Uses the SAME rotation/rate-limit pool as the vision
-# calls above (_get_available_nvidia_client) since it's the same provider —
-# just without an image in the payload. Groq is now only a fallback here,
-# used ONLY when the Mistral pool itself is exhausted/rate-limited/erroring.
-MISTRAL_TEXT_MODELS = ["glm-4.7-flash"]
-MISTRAL_TEXT_MODEL = MISTRAL_TEXT_MODELS[0]
-
-
-async def _call_mistral_text_with_rotation(messages: list, max_tokens: int = 400) -> str:
-    total_keys = len(_nvidia_clients)
-    if total_keys == 0:
-        raise RuntimeError("MISTRAL_API_KEYS ያልተቀመጠ!")
-
-    max_attempts = total_keys * 3 + len(MISTRAL_TEXT_MODELS)
-    last_error = None
-    last_limited_idx = None
-
-    for attempt in range(max_attempts):
-        try:
-            client, idx = await _get_available_nvidia_client()
-        except RuntimeError as e:
-            logger.warning(f"[Mistral Text] {e} — retrying once more after short wait")
-            await asyncio.sleep(2)
-            continue
-
-        model = _mistral_pick_model(MISTRAL_TEXT_MODELS)
-        try:
-            async with _zai_key_locks[idx]:
-                response = await asyncio.to_thread(
-                    lambda c=client, m=model: c.chat.completions.create(
-                        model=m,
-                        messages=messages,
-                        max_tokens=max_tokens,
-                        temperature=0.1,
-                        extra_body={"thinking": {"type": "disabled"}},
-                    )
-                )
-            _nvidia_clear_blocked(idx)
-            _u = getattr(response, "usage", None)
-            if _u:
-                logger.info(f"[Mistral Text] tokens used: total={_u.total_tokens}")
-            raw = response.choices[0].message.content or ""
-            text = raw.strip()
-            logger.info(f"[Mistral Text] raw response (key {idx+1}): {raw[:300]!r}")
-            if not text:
-                logger.warning(f"[Mistral Text] Key #{idx+1} returned empty content — attempt {attempt+1}/{max_attempts}")
-                last_limited_idx = idx
-                continue
-            if last_limited_idx is not None and last_limited_idx != idx:
-                logger.info(f"[Mistral Text] 🔄 Rotated: Key #{last_limited_idx+1} → Key #{idx+1}")
-            logger.info(f"[Mistral Text] ✅ Key #{idx+1}/{total_keys} used ({model})")
-            return text
-        except Exception as e:
-            last_error = e
-            err_str = str(e).lower()
-            if "rate" in err_str or "429" in err_str or "limit" in err_str:
-                _log_mistral_limit_info(e, "Mistral Text")
-                logger.warning(f"[Mistral Text] Key #{idx+1} rate limited — attempt {attempt+1}/{max_attempts}")
-                _nvidia_mark_blocked(idx)
-                last_limited_idx = idx
-                continue
-            if _mistral_is_tier_error(e):
-                logger.warning(f"[Mistral Text] model {model} not allowed — skipping it, trying next: {e}")
-                _mistral_bad_models[model] = time.time()
-                continue
-            logger.error(f"[Mistral Text] Non-rate error: {e}")
-            raise
-
-    raise RuntimeError(f"All Mistral text keys exhausted after {max_attempts} attempts: {last_error}")
-
-
-# Z.ai free text model (glm-4.7-flash) ሁልጊዜ 429 (code 1302) ይመታል → SMS ትንተና 6+ ሰከንድ ይዘገያል።
-# False = text ትንተና በቀጥታ ወደ Groq ይሄዳል (Z.ai ለፎቶ ብቻ)። ወደ Z.ai ለመመለስ True አድርግ።
-TEXT_USE_ZAI = False
+    return
 
 
 async def _call_text_ai_mistral_then_groq(messages: list, max_tokens: int = 400) -> str:
     """
-    Mistral primary → Groq fallback (Groq ጥቅም ላይ የሚውለው Mistral pool ራሱ
-    ሙሉ በሙሉ ሲያልቅ/rate-limit ሲመታ/error ሲሰጥ ብቻ ነው)። parse_sms(),
-    URL-receipt parsing, እና Amharic description ሁሉ ይህንኑ ይጠቀማሉ።
+    ጽሑፍ ትንተና በቀጥታ ወደ Groq ይሄዳል። parse_sms(), URL-receipt parsing,
+    እና Amharic description ሁሉ ይህንኑ ይጠቀማሉ።
     """
-    if TEXT_USE_ZAI and _nvidia_clients:
-        try:
-            return await _call_mistral_text_with_rotation(messages, max_tokens=max_tokens)
-        except Exception as e:
-            logger.warning(f"[TextAI] Mistral exhausted/failed — falling back to Groq: {e}")
-    elif TEXT_USE_ZAI:
-        logger.warning("[TextAI] No Mistral keys configured — using Groq directly")
-
     return await _call_groq_with_rotation(messages, max_tokens=max_tokens)
 
 
@@ -828,6 +484,73 @@ async def _call_gemini_with_rotation(image_base64: str, prompt: str) -> str:
             raise
 
     raise RuntimeError(f"All Gemini keys exhausted after {max_attempts} attempts: {last_error}")
+
+
+# ============================================================
+# GEMMA 4 (Gemini API) — vision, replaces Z.ai. Uses GEMINI_API_KEYS; its quota is separate from Gemini Flash.
+# ============================================================
+
+GEMMA_MODEL = "gemma-4-26b-a4b-it"
+_gemma_index = 0
+
+
+async def _call_gemma_with_rotation(image_base64: str, prompt: str) -> str:
+    global _gemma_index
+    total_keys = len(GEMINI_API_KEYS)
+    if total_keys == 0:
+        raise RuntimeError("GEMINI_API_KEY ያልተቀመጠ!")
+
+    last_error = None
+    for attempt in range(total_keys):
+        idx = _gemma_index % total_keys
+        _gemma_index += 1
+        key = GEMINI_API_KEYS[idx]
+        try:
+            url = f"{GEMINI_API_BASE}/{GEMMA_MODEL}:generateContent?key={key}"
+            payload = {
+                "contents": [{
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": image_base64}},
+                    ]
+                }],
+                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1000},
+            }
+            async with httpx.AsyncClient(timeout=30) as client:
+                res = await client.post(url, json=payload)
+
+            if res.status_code == 429:
+                logger.warning(f"[Gemma] Key #{idx+1} rate limited — attempt {attempt+1}/{total_keys}")
+                last_error = RuntimeError("429 rate limited")
+                continue
+
+            res.raise_for_status()
+            data = res.json()
+            candidates = data.get("candidates") or []
+            raw = ""
+            if candidates:
+                parts = candidates[0].get("content", {}).get("parts") or []
+                # "thought" parts (ሞዴሉ የሚያስበው ጽሑፍ) ከመልሱ ውጭ ይሁኑ
+                raw = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+            text = raw.strip()
+            logger.info(f"[Gemma] raw response (key {idx+1}): {raw[:300]!r}")
+            if not text:
+                logger.warning(f"[Gemma] Key #{idx+1} returned empty/blocked content ({data.get('promptFeedback')}) — attempt {attempt+1}/{total_keys}")
+                last_error = RuntimeError("empty response")
+                continue
+            logger.info(f"[Gemma] ✅ Key #{idx+1}/{total_keys} used ({GEMMA_MODEL})")
+            return text
+
+        except httpx.HTTPStatusError as e:
+            last_error = e
+            logger.error(f"[Gemma] HTTP error on key #{idx+1}: {e}")
+            raise
+        except Exception as e:
+            last_error = e
+            logger.error(f"[Gemma] Non-rate error on key #{idx+1}: {e}")
+            raise
+
+    raise RuntimeError(f"All Gemma attempts failed across {total_keys} key(s): {last_error}")
 
 
 # ============================================================
@@ -1501,7 +1224,7 @@ JSON object below, starting with { and ending with }.
         except Exception as e:
             logger.warning(f"[Screenshot] Gemini failed/unparseable: {e} — trying Mistral")
             try:
-                text = await _call_nvidia_with_rotation(image_base64, prompt)
+                text = await _call_gemma_with_rotation(image_base64, prompt)
                 logger.info(f"[Screenshot] Mistral raw response: {text[:300]!r}")
                 return _parse(text, "Mistral")
             except Exception as e2:
@@ -1510,7 +1233,7 @@ JSON object below, starting with { and ending with }.
 
     nvidia_parsed = None
     try:
-        text = await _call_nvidia_with_rotation(image_base64, prompt)
+        text = await _call_gemma_with_rotation(image_base64, prompt)
         logger.info(f"[Screenshot] Mistral raw response: {text[:300]!r}")
         nvidia_parsed = _parse(text, "Mistral")
     except Exception as e:
@@ -1633,7 +1356,7 @@ JSON object below, starting with {{ and ending with }}.
         return {"result": result, "confidence": confidence, "not_lottery": False}
 
     # 1) Mistral first. High confidence (>= WINNER_CONFIDENCE_THRESHOLD) → trust it outright.
-    mistral_outcome = await _try_provider("Mistral", _call_nvidia_with_rotation)
+    mistral_outcome = await _try_provider("Mistral", _call_gemma_with_rotation)
     if mistral_outcome and mistral_outcome["not_lottery"]:
         return None  # valid classification (not a lottery photo)
 
