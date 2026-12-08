@@ -384,11 +384,12 @@ async def _background_recheck_blocked_gemini_keys():
 
                 key = GEMINI_API_KEYS[idx]
                 try:
-                    url = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent?key={key}"
+                    url = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
                     async with httpx.AsyncClient(timeout=15) as client:
                         res = await client.post(
                             url,
                             json={"contents": [{"parts": [{"text": "ping"}]}]},
+                            headers={"x-goog-api-key": key},
                         )
                     if res.status_code == 200:
                         _gemini_clear_blocked(idx)
@@ -436,7 +437,7 @@ async def _call_gemini_with_rotation(image_base64: str, prompt: str) -> str:
             continue
 
         try:
-            url = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent?key={key}"
+            url = f"{GEMINI_API_BASE}/{GEMINI_MODEL}:generateContent"
             payload = {
                 "contents": [{
                     "parts": [
@@ -447,7 +448,7 @@ async def _call_gemini_with_rotation(image_base64: str, prompt: str) -> str:
                 "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600},
             }
             async with httpx.AsyncClient(timeout=30) as client:
-                res = await client.post(url, json=payload)
+                res = await client.post(url, json=payload, headers={"x-goog-api-key": key})
 
             if res.status_code == 429:
                 logger.warning(f"[Gemini] Key #{idx+1} rate limited — attempt {attempt+1}/{max_attempts}")
@@ -506,7 +507,7 @@ async def _call_gemma_with_rotation(image_base64: str, prompt: str) -> str:
         _gemma_index += 1
         key = GEMINI_API_KEYS[idx]
         try:
-            url = f"{GEMINI_API_BASE}/{GEMMA_MODEL}:generateContent?key={key}"
+            url = f"{GEMINI_API_BASE}/{GEMMA_MODEL}:generateContent"
             payload = {
                 "contents": [{
                     "parts": [
@@ -517,7 +518,7 @@ async def _call_gemma_with_rotation(image_base64: str, prompt: str) -> str:
                 "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1000},
             }
             async with httpx.AsyncClient(timeout=30) as client:
-                res = await client.post(url, json=payload)
+                res = await client.post(url, json=payload, headers={"x-goog-api-key": key})
 
             if res.status_code == 429:
                 logger.warning(f"[Gemma] Key #{idx+1} rate limited — attempt {attempt+1}/{total_keys}")
