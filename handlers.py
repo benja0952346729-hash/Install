@@ -493,7 +493,8 @@ async def _call_gemini_with_rotation(image_base64: str, prompt: str) -> str:
 # GEMMA 4 (Gemini API) — vision, replaces Z.ai. Uses GEMINI_API_KEYS; its quota is separate from Gemini Flash.
 # ============================================================
 
-GEMMA_MODEL = "gemma-4-26b-a4b-it"
+# ሁለት የGemma 4 ሞዴሎች — አንዱ ሲጨናነቅ (503) ወይም ሲጠፋ (404) ቀጣዩ ይሞከራል። በRailway ተለዋዋጭ GEMMA_MODELS (በኮማ የተለዩ) መቀየር ይቻላል
+GEMMA_MODELS = [m.strip() for m in os.environ.get("GEMMA_MODELS", "gemma-4-26b-a4b-it,gemma-4-31b-it").split(",") if m.strip()]
 _gemma_index = 0
 
 
@@ -504,56 +505,59 @@ async def _call_gemma_with_rotation(image_base64: str, prompt: str) -> str:
         raise RuntimeError("GEMINI_API_KEY ያልተቀመጠ!")
 
     last_error = None
-    for attempt in range(total_keys):
-        idx = _gemma_index % total_keys
-        _gemma_index += 1
-        key = GEMINI_API_KEYS[idx]
-        try:
-            url = f"{GEMINI_API_BASE}/{GEMMA_MODEL}:generateContent"
-            payload = {
-                "contents": [{
-                    "parts": [
-                        {"text": prompt},
-                        {"inline_data": {"mime_type": "image/jpeg", "data": image_base64}},
-                    ]
-                }],
-                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1000},
-            }
-            async with httpx.AsyncClient(timeout=30) as client:
-                res = await client.post(url, json=payload, headers={"x-goog-api-key": key})
+    for model in GEMMA_MODELS:
+        for attempt in range(total_keys):
+            idx = _gemma_index % total_keys
+            _gemma_index += 1
+            key = GEMINI_API_KEYS[idx]
+            try:
+                url = f"{GEMINI_API_BASE}/{model}:generateContent"
+                payload = {
+                    "contents": [{
+                        "parts": [
+                            {"text": prompt},
+                            {"inline_data": {"mime_type": "image/jpeg", "data": image_base64}},
+                        ]
+                    }],
+                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1000},
+                }
+                async with httpx.AsyncClient(timeout=30) as client:
+                    res = await client.post(url, json=payload, headers={"x-goog-api-key": key})
 
-            if res.status_code == 429:
-                logger.warning(f"[Gemma] Key #{idx+1} rate limited — attempt {attempt+1}/{total_keys}")
-                last_error = RuntimeError("429 rate limited")
-                continue
+                if res.status_code == 429:
+                    logger.warning(f"[Gemma] Key #{idx+1} rate limited — attempt {attempt+1}/{total_keys}")
+                    last_error = RuntimeError("429 rate limited")
+                    continue
 
-            res.raise_for_status()
-            data = res.json()
-            candidates = data.get("candidates") or []
-            raw = ""
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts") or []
-                # "thought" parts (ሞዴሉ የሚያስበው ጽሑፍ) ከመልሱ ውጭ ይሁኑ
-                raw = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-            text = raw.strip()
-            logger.info(f"[Gemma] raw response (key {idx+1}): {raw[:300]!r}")
-            if not text:
-                logger.warning(f"[Gemma] Key #{idx+1} returned empty/blocked content ({data.get('promptFeedback')}) — attempt {attempt+1}/{total_keys}")
-                last_error = RuntimeError("empty response")
-                continue
-            logger.info(f"[Gemma] ✅ Key #{idx+1}/{total_keys} used ({GEMMA_MODEL})")
-            return text
+                res.raise_for_status()
+                data = res.json()
+                candidates = data.get("candidates") or []
+                raw = ""
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts") or []
+                    # "thought" parts (ሞዴሉ የሚያስበው ጽሑፍ) ከመልሱ ውጭ ይሁኑ
+                    raw = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                text = raw.strip()
+                logger.info(f"[Gemma] raw response (key {idx+1}): {raw[:300]!r}")
+                if not text:
+                    logger.warning(f"[Gemma] Key #{idx+1} returned empty/blocked content ({data.get('promptFeedback')}) — attempt {attempt+1}/{total_keys}")
+                    last_error = RuntimeError("empty response")
+                    continue
+                logger.info(f"[Gemma] ✅ Key #{idx+1}/{total_keys} used ({model})")
+                return text
 
-        except httpx.HTTPStatusError as e:
-            last_error = e
-            logger.error(f"[Gemma] HTTP error on key #{idx+1}: {e}")
-            raise
-        except Exception as e:
-            last_error = e
-            logger.error(f"[Gemma] Non-rate error on key #{idx+1}: {e}")
-            raise
-
-    raise RuntimeError(f"All Gemma attempts failed across {total_keys} key(s): {last_error}")
+            except httpx.HTTPStatusError as e:
+                last_error = e
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                logger.error(f"[Gemma] {model} HTTP error on key #{idx+1}: {e}")
+                if status in (404, 500, 502, 503, 504):
+                    break  # ይህ ሞዴል አልተገኘም/ተጨናንቋል → ቀጣዩን ሞዴል ሞክር
+                raise
+            except Exception as e:
+                last_error = e
+                logger.error(f"[Gemma] Non-rate error on key #{idx+1}: {e}")
+                raise
+    raise RuntimeError(f"All Gemma attempts failed across {len(GEMMA_MODELS)} model(s) x {total_keys} key(s): {last_error}")
 
 
 # ============================================================
