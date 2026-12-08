@@ -302,7 +302,9 @@ try:
 except ImportError:
     GEMINI_API_KEYS = []
 
-GEMINI_MODEL = "gemini-2.5-flash"
+# gemini-2.5-flash ለአዲስ API ቁልፎች ተዘግቷል (404 "no longer available to new users")።
+# ሞዴሉን በRailway ተለዋዋጭ GEMINI_MODEL መቀየር ይቻላል (ኮድ ሳይነካ)።
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip()
 # Which model reads payment screenshots FIRST (one call per photo):
 #   "gemini"  → Gemini only; Mistral is used just if Gemini fails (best for Amharic)
 #   "mistral" → old behaviour: Mistral first, and Gemini again if the photo is Amharic (2 calls)
