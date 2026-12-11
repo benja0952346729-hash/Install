@@ -36,6 +36,7 @@ from database import (
     delete_pending_screenshot_payment,
 )
 from database import save_message_op, get_message_link  # 😱 undo: መልእክት ↔ ሥራ መዝገብ
+from database import count_unmatched_sms_for_user
 from jina_brain import get_shared_jina_key
 
 logger = logging.getLogger(__name__)
@@ -934,6 +935,46 @@ async def handle_payment_photo(bot, msg, nekay_cb=None, group_id: int = None):
         photo = msg.photo[-1]
         image_base64 = await download_image_as_base64(photo.file_id)
         receipt_msg = await msg.reply_text("እሺ ቤተሰብ 🙏")
+
+        # ⚡ FAST PATH (AI ሳይጠራ): ተጠቃሚው fingerprint ካለው እና ከዚያ አካውንት የመጣ ያልተዛመደ SMS ካለ
+        # ወዲያው ያጸድቃል ("መልካም ዕድል")። ካልተገኘ ከታች እንደ ድሮው AI ያነባል።
+        fast_match = None
+        try:
+            _fast_settings = get_active_settings(group_id=_group_id)
+            if _fast_settings:
+                # ደህንነት: ልክ 1 ያልተዛመደ SMS ሲኖር ብቻ ፈጣኑ መንገድ ይሰራል።
+                # ከ1 በላይ (ሁለት ክፍያ) ከሆነ ስክሪንሾቱ የትኛውን እንደሚወክል AI ማንበብ አለበት።
+                _fast_n = await _count_fingerprint_sms(_group_id, telegram_id, _fast_settings["id"])
+                if _fast_n == 1:
+                    fast_match = await _fingerprint_fallback_match(
+                        group_id=_group_id, telegram_id=telegram_id, game_id=_fast_settings["id"],
+                        context_label="Payment Photo (fast)",
+                    )
+                elif _fast_n > 1:
+                    logger.info(
+                        f"[Payment Photo] {_fast_n} unmatched SMS for telegram_id={telegram_id} "
+                        f"— skipping fast path, AI reads the screenshot"
+                    )
+        except Exception as _fast_err:
+            logger.warning(f"[Payment Photo] fast path error: {_fast_err}")
+            fast_match = None
+
+        if fast_match:
+            await notify_match(
+                bot,
+                {**fast_match, "telegram_id": telegram_id, "group_id": _group_id},
+                msg.message_id, _group_id,
+                nekay_cb=nekay_cb,
+                success_msg=random.choice(PAYMENT_SUCCESS_MESSAGES),
+                receipt_msg_id=receipt_msg.message_id,
+                receipt_chat_id=chat_id,
+            )
+            try:
+                log_activity(_group_id, payments=1)
+            except Exception:
+                pass
+            return
+
         analysis = await analyze_screenshot(image_base64)
 
         if not analysis:
@@ -1041,6 +1082,36 @@ async def handle_payment_photo(bot, msg, nekay_cb=None, group_id: int = None):
 # SMS ፈልገን በዚያ ስም/ last4 እንዲዛመድ እናደርጋለን። find_matching_sms() ራሱ
 # ምንም አልተነካም — ይህ ተጨማሪ ደረጃ (second-chance) ብቻ ነው።
 # ============================================================
+
+async def _count_fingerprint_sms(group_id: int, telegram_id: int, game_id) -> int:
+    """
+    ከተጠቃሚው fingerprint ጋር የሚመሳሰሉ ያልተዛመዱ SMS ብዛት (ምንም አያጠፋም)።
+    ስህተት ወይም fingerprint የለም ከሆነ -1 (ፈጣኑ መንገድ አይሰራም → AI)።
+    """
+    try:
+        from database import get_conn
+        conn = get_conn()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT full_name, phone_last4, account_last4
+            FROM user_payment_fingerprints
+            WHERE group_id=%s AND telegram_id=%s
+            LIMIT 1
+        """, (group_id, telegram_id))
+        row = cur.fetchone()
+        cur.close()
+        conn.close()
+        if not row or not any(row):
+            return -1
+        fp_name, fp_phone, fp_account = row
+        return count_unmatched_sms_for_user(
+            group_id=group_id, sender_name=fp_name,
+            phone_last4=fp_phone, account_last4=fp_account, game_id=game_id,
+        )
+    except Exception as e:
+        logger.warning(f"[Payment Photo] fingerprint count error: {e}")
+        return -1
+
 
 async def _fingerprint_fallback_match(group_id: int, telegram_id: int, game_id, context_label: str = ""):
     try:
@@ -1512,6 +1583,38 @@ async def handle_winner_photo(bot, msg, settings: dict, group_id: int = None) ->
 # MATCH NOTIFICATION
 # ============================================================
 
+def track_bot_reply(group_id, user_msg_id, sent):
+    """😱 ስረዛ: ቦቱ ለአንድ የተጠቃሚ መልእክት የሰጠውን መልስ ID ይመዘግባል (አብሮ እንዲጠፋ)።"""
+    try:
+        if group_id and user_msg_id and sent is not None and getattr(sent, "message_id", None):
+            save_message_op(group_id, user_msg_id, "reply", None, None, {"message_id": sent.message_id})
+    except Exception as _tr_err:
+        logger.warning(f"[MessageOps] reply track error: {_tr_err}")
+
+
+class TrackedMsg:
+    """msg ን ይጠቀልላል — msg.reply_text() ሲጠራ የቦቱን መልስ ID ይመዘግባል፤ ሌላው ሁሉ እንዳለ ይተላለፋል።"""
+
+    def __init__(self, msg, group_id):
+        object.__setattr__(self, "_m", msg)
+        object.__setattr__(self, "_gid", group_id)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_m"), name)
+
+    async def reply_text(self, *args, **kwargs):
+        m = object.__getattribute__(self, "_m")
+        sent = await m.reply_text(*args, **kwargs)
+        track_bot_reply(object.__getattribute__(self, "_gid"), m.message_id, sent)
+        return sent
+
+
+async def _send_tracked(bot, group_id, anchor_id, **kwargs):
+    sent = await bot.send_message(**kwargs)
+    track_bot_reply(group_id, anchor_id, sent)
+    return sent
+
+
 def _record_pay_op(group_id, message_id, user_id, result):
     """😱 ስረዛ እንዲቻል: ክፍያው ምን እንደለወጠ በተጠቃሚው መልእክት ID ስር ይመዘግባል።"""
     try:
@@ -1584,9 +1687,9 @@ async def notify_match(bot, match_data: dict, reply_msg_id=None, chat_id=None, n
                 pass
         if target_chat:
             if reply_msg_id:
-                await bot.send_message(chat_id=target_chat, text=final_msg, reply_to_message_id=reply_msg_id)
+                await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=final_msg, reply_to_message_id=reply_msg_id)
             else:
-                await bot.send_message(chat_id=target_chat, text=final_msg)
+                await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=final_msg)
     else:
         settings_check = get_active_settings(group_id=_group_id)
         needed_msg = ""
@@ -1622,14 +1725,14 @@ async def notify_match(bot, match_data: dict, reply_msg_id=None, chat_id=None, n
                     pass
                 if target_chat:
                     if reply_msg_id:
-                        await bot.send_message(chat_id=target_chat, text=message, reply_to_message_id=reply_msg_id)
+                        await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=message, reply_to_message_id=reply_msg_id)
                     else:
-                        await bot.send_message(chat_id=target_chat, text=message)
+                        await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=message)
         elif target_chat:
             if reply_msg_id:
-                await bot.send_message(chat_id=target_chat, text=message, reply_to_message_id=reply_msg_id)
+                await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=message, reply_to_message_id=reply_msg_id)
             else:
-                await bot.send_message(chat_id=target_chat, text=message)
+                await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=message)
 
     if nekay_cb and confirmed:
         await nekay_cb(confirmed)
