@@ -37,6 +37,7 @@ from database import (
 )
 from database import save_message_op, get_message_link  # 😱 undo: መልእክት ↔ ሥራ መዝገብ
 from database import count_unmatched_sms_for_user
+from database import get_user_fingerprints, count_unmatched_sms_for_fingerprints, delete_sms_payment
 from jina_brain import get_shared_jina_key
 
 logger = logging.getLogger(__name__)
@@ -845,6 +846,7 @@ async def _handle_sms_webhook_impl(raw_sms: str, bot=None, nekay_cb=None, group_
             claim = find_payment_claim_by_fingerprint(
                 group_id=group_id, sender_name=sender_name,
                 phone_last4=phone_last4, account_last4=account_last4,
+                pay_type=sms_type,
             )
         except Exception as e:
             logger.warning(f"[SMS] payment_claim fingerprint lookup error: {e}")
@@ -880,6 +882,14 @@ async def _handle_sms_webhook_impl(raw_sms: str, bot=None, nekay_cb=None, group_
                 delete_pending_screenshot_payment(group_id, claim_telegram_id)
             except Exception:
                 pass
+
+            # ይህ SMS በ "ልኬያለው" claim ክፍያ አጽድቋል — ረድፉ በpool ውስጥ ከቀረ ተጠቃሚው
+            # በኋላ ስክሪንሾት ሲልክ ዳግም ይዛመድና ሁለተኛ ጊዜ ይጸድቃል፤ ስለዚህ ወዲያው ይጠፋል።
+            try:
+                if result.get("sms_id"):
+                    delete_sms_payment(result["sms_id"])
+            except Exception as e:
+                logger.warning(f"[SMS] claim-consumed SMS delete error: {e}")
 
             if confirmed and settings:
                 try:
@@ -1032,7 +1042,7 @@ async def handle_payment_photo(bot, msg, nekay_cb=None, group_id: int = None):
         if not match:
             match = await _fingerprint_fallback_match(
                 group_id=_group_id, telegram_id=telegram_id, game_id=game_id,
-                context_label="Payment Photo",
+                context_label="Payment Photo", expect_amount=amount,
             )
 
         if not match:
@@ -1085,68 +1095,44 @@ async def handle_payment_photo(bot, msg, nekay_cb=None, group_id: int = None):
 
 async def _count_fingerprint_sms(group_id: int, telegram_id: int, game_id) -> int:
     """
-    ከተጠቃሚው fingerprint ጋር የሚመሳሰሉ ያልተዛመዱ SMS ብዛት (ምንም አያጠፋም)።
-    ስህተት ወይም fingerprint የለም ከሆነ -1 (ፈጣኑ መንገድ አይሰራም → AI)።
+    ከተጠቃሚው fingerprints (ስም + last4 + ባንክ) ጋር የሚመሳሰሉ ያልተዛመዱ SMS ብዛት
+    (ምንም አያጠፋም)። ስህተት ወይም fingerprint የለም ከሆነ -1 (ፈጣኑ መንገድ አይሰራም → AI)።
     """
     try:
-        from database import get_conn
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT full_name, phone_last4, account_last4
-            FROM user_payment_fingerprints
-            WHERE group_id=%s AND telegram_id=%s
-            LIMIT 1
-        """, (group_id, telegram_id))
-        row = cur.fetchone()
-        cur.close()
-        conn.close()
-        if not row or not any(row):
+        fps = await asyncio.to_thread(get_user_fingerprints, group_id, telegram_id)
+        usable = [fp for fp in fps if fp[0] and (fp[1] or fp[2])]
+        if not usable:
             return -1
-        fp_name, fp_phone, fp_account = row
-        return count_unmatched_sms_for_user(
-            group_id=group_id, sender_name=fp_name,
-            phone_last4=fp_phone, account_last4=fp_account, game_id=game_id,
+        return await asyncio.to_thread(
+            count_unmatched_sms_for_fingerprints, group_id, usable, game_id,
         )
     except Exception as e:
         logger.warning(f"[Payment Photo] fingerprint count error: {e}")
         return -1
 
 
-async def _fingerprint_fallback_match(group_id: int, telegram_id: int, game_id, context_label: str = ""):
+async def _fingerprint_fallback_match(group_id: int, telegram_id: int, game_id, context_label: str = "", expect_amount=None):
     try:
-        from database import get_conn
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT full_name, phone_last4, account_last4
-            FROM user_payment_fingerprints
-            WHERE group_id=%s AND telegram_id=%s
-            LIMIT 1
-        """, (group_id, telegram_id))
-        row = cur.fetchone()
-        cur.close()
-        conn.close()
+        fps = await asyncio.to_thread(get_user_fingerprints, group_id, telegram_id)
     except Exception as e:
         logger.warning(f"[{context_label}] fingerprint lookup error: {e}")
-        row = None
+        fps = []
 
-    if not row:
-        return None
-
-    fp_name, fp_phone, fp_account = row
-    if not fp_name and not fp_phone and not fp_account:
-        return None
-
-    try:
-        fp_match = find_unmatched_sms_for_user(
-            group_id=group_id, sender_name=fp_name,
-            phone_last4=fp_phone, account_last4=fp_account,
-            game_id=game_id,
-        )
-    except Exception as e:
-        logger.warning(f"[{context_label}] fingerprint SMS match error: {e}")
-        return None
+    fp_match = None
+    for fp_name, fp_phone, fp_account, fp_type in fps:
+        if not (fp_name and (fp_phone or fp_account)):
+            continue
+        try:
+            fp_match = find_unmatched_sms_for_user(
+                group_id=group_id, sender_name=fp_name,
+                phone_last4=fp_phone, account_last4=fp_account,
+                game_id=game_id, pay_type=fp_type, expect_amount=expect_amount,
+            )
+        except Exception as e:
+            logger.warning(f"[{context_label}] fingerprint SMS match error: {e}")
+            fp_match = None
+        if fp_match:
+            break
 
     if fp_match:
         logger.info(f"[{context_label}] ✅ Fallback matched via fingerprint | telegram_id={telegram_id} | amount={fp_match.get('amount')}")
@@ -1195,7 +1181,7 @@ async def handle_receipt_url(bot, msg, url: str, telegram_id: int, group_id: int
         if not match:
             match = await _fingerprint_fallback_match(
                 group_id=_group_id, telegram_id=telegram_id, game_id=game_id,
-                context_label="Receipt URL",
+                context_label="Receipt URL", expect_amount=amount,
             )
             fallback_used = match is not None
 
@@ -1207,7 +1193,16 @@ async def handle_receipt_url(bot, msg, url: str, telegram_id: int, group_id: int
                 description="Receipt URL: " + url,
                 group_id=_group_id,
                 game_id=game_id,
+                receipt_chat_id=chat_id,
+                receipt_message_id=receipt_msg.message_id,
             )
+            # SMS በኋላ ሲመጣ "መልካም ዕድል" በተጠቃሚው URL መልእክት ላይ reply እንዲሆን link ይመዘገባል
+            # (receipt መልእክቱ ከታች ቢጠፋም ID-ው ለ link ይበቃል)
+            try:
+                save_message_op(_group_id, receipt_msg.message_id, "link", telegram_id, game_id,
+                                {"anchor": msg.message_id})
+            except Exception as _lk_err:
+                logger.warning(f"[MessageOps] URL link save error: {_lk_err}")
             try:
                 await bot.delete_message(chat_id=chat_id, message_id=receipt_msg.message_id)
             except Exception:
@@ -1615,6 +1610,17 @@ async def _send_tracked(bot, group_id, anchor_id, **kwargs):
     return sent
 
 
+async def _send_reply_tracked(bot, group_id, anchor_id, reply_to, **kwargs):
+    """reply_to ካለ በዚያ መልእክት ላይ reply ያደርጋል፤ ዋናው መልእክት ከተሰረዘ (reply አልተቻለም)
+    ያለ reply ይልካል — ክፍያ ማረጋገጫ መልእክት እንዳይጠፋ።"""
+    if reply_to:
+        try:
+            return await _send_tracked(bot, group_id, anchor_id, reply_to_message_id=reply_to, **kwargs)
+        except Exception as e:
+            logger.info(f"[NotifyMatch] reply to {reply_to} failed ({e}) — sending without reply")
+    return await _send_tracked(bot, group_id, anchor_id, **kwargs)
+
+
 def _record_pay_op(group_id, message_id, user_id, result):
     """😱 ስረዛ እንዲቻል: ክፍያው ምን እንደለወጠ በተጠቃሚው መልእክት ID ስር ይመዘግባል።"""
     try:
@@ -1637,9 +1643,13 @@ async def notify_match(bot, match_data: dict, reply_msg_id=None, chat_id=None, n
     remaining_balance = result["remaining_balance"]
 
     # 😱 undo anchor: የተጠቃሚው ስክሪንሾት/መልእክት (reply_msg_id)፤ SMS በኋላ ከመጣ ከ receipt መልእክት ወደ ዋናው ይያያዛል
-    _anchor_id = reply_msg_id
-    if not _anchor_id and receipt_msg_id:
-        _anchor_id = get_message_link(_group_id, receipt_msg_id) or receipt_msg_id
+    # SMS ከስክሪንሾት በኋላ ሲመጣ reply_msg_id የለም፤ የተጠቃሚው ስክሪንሾት መልእክት ID ከ receipt መልእክቱ
+    # link ይገኛል — "መልካም ዕድል" በዚያ ስክሪንሾት ላይ reply ሆኖ ይላካል።
+    _linked_id = None
+    if not reply_msg_id and receipt_msg_id:
+        _linked_id = get_message_link(_group_id, receipt_msg_id)
+    _anchor_id = reply_msg_id or _linked_id or receipt_msg_id
+    _reply_to_id = reply_msg_id or _linked_id
     _record_pay_op(_group_id, _anchor_id, telegram_id, result)
 
     logger.info(f"[Match] ✅ TelegramID: {telegram_id} | ETB {amount} | confirmed: {len(confirmed)}")
@@ -1652,11 +1662,18 @@ async def notify_match(bot, match_data: dict, reply_msg_id=None, chat_id=None, n
         sender_name = match_data.get("sender_name")
         phone_last4 = match_data.get("phone_last4")
         account_last4 = match_data.get("account_last4")
-        if _group_id and (sender_name or phone_last4 or account_last4):
+        # ስም (ከ SMS) + last4 (ከ SMS) ሁለቱም ሲኖሩ ብቻ፣ ከ SMS ባንክ (pay_type) ጋር ይቀመጣል።
+        # last4 የሌለው fingerprint ማዛመድ ስለማይችል አይቀመጥም።
+        if _group_id and sender_name and (phone_last4 or account_last4):
             save_user_fingerprint(
                 group_id=_group_id, telegram_id=telegram_id,
                 full_name=sender_name, phone_last4=phone_last4,
                 account_last4=account_last4, pay_type=pay_type,
+            )
+        elif _group_id:
+            logger.info(
+                f"[Fingerprint] skipped (name/last4 missing in SMS) | telegram_id={telegram_id} "
+                f"| name={bool(sender_name)} phone={bool(phone_last4)} account={bool(account_last4)} | type={pay_type}"
             )
     except Exception as _fp_err:
         logger.warning(f"[Fingerprint] learn error: {_fp_err}")
@@ -1686,10 +1703,7 @@ async def notify_match(bot, match_data: dict, reply_msg_id=None, chat_id=None, n
             except Exception:
                 pass
         if target_chat:
-            if reply_msg_id:
-                await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=final_msg, reply_to_message_id=reply_msg_id)
-            else:
-                await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=final_msg)
+            await _send_reply_tracked(bot, _group_id, _anchor_id, _reply_to_id, chat_id=target_chat, text=final_msg)
     else:
         settings_check = get_active_settings(group_id=_group_id)
         needed_msg = ""
@@ -1724,15 +1738,9 @@ async def notify_match(bot, match_data: dict, reply_msg_id=None, chat_id=None, n
                 except Exception:
                     pass
                 if target_chat:
-                    if reply_msg_id:
-                        await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=message, reply_to_message_id=reply_msg_id)
-                    else:
-                        await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=message)
+                    await _send_reply_tracked(bot, _group_id, _anchor_id, _reply_to_id, chat_id=target_chat, text=message)
         elif target_chat:
-            if reply_msg_id:
-                await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=message, reply_to_message_id=reply_msg_id)
-            else:
-                await _send_tracked(bot, _group_id, _anchor_id, chat_id=target_chat, text=message)
+            await _send_reply_tracked(bot, _group_id, _anchor_id, _reply_to_id, chat_id=target_chat, text=message)
 
     if nekay_cb and confirmed:
         await nekay_cb(confirmed)
@@ -1802,25 +1810,14 @@ async def handle_payment_claim(bot, msg, user_id: int, group_id: int, settings: 
     """
     _group_id = group_id or msg.chat.id
 
-    fp_conn_ok = True
     try:
-        from database import get_conn
-        conn = get_conn()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT full_name, phone_last4, account_last4
-            FROM user_payment_fingerprints
-            WHERE group_id=%s AND telegram_id=%s
-            LIMIT 1
-        """, (_group_id, user_id))
-        row = cur.fetchone()
-        cur.close()
-        conn.close()
+        fps = await asyncio.to_thread(get_user_fingerprints, _group_id, user_id)
     except Exception as e:
         logger.warning(f"[PaymentClaim] fingerprint lookup error: {e}")
-        row = None
+        fps = []
+    fps = [fp for fp in fps if fp[0] and (fp[1] or fp[2])]
 
-    if not row:
+    if not fps:
         # fingerprint የለም — ምንም አናድርግ፣ 🙏 reaction ብቻ
         try:
             await bot.set_message_reaction(chat_id=msg.chat.id, message_id=msg.message_id, reaction=["🙏"])
@@ -1828,14 +1825,16 @@ async def handle_payment_claim(bot, msg, user_id: int, group_id: int, settings: 
             logger.warning(f"[PaymentClaim] Could not set reaction: {e}")
         return
 
-    full_name, phone_last4, account_last4 = row
-
     game_id = settings["id"] if settings else None
-    sms_match = find_unmatched_sms_for_user(
-        group_id=_group_id, sender_name=full_name,
-        phone_last4=phone_last4, account_last4=account_last4,
-        game_id=game_id,
-    )
+    sms_match = None
+    for full_name, phone_last4, account_last4, fp_type in fps:
+        sms_match = find_unmatched_sms_for_user(
+            group_id=_group_id, sender_name=full_name,
+            phone_last4=phone_last4, account_last4=account_last4,
+            game_id=game_id, pay_type=fp_type,
+        )
+        if sms_match:
+            break
 
     if not sms_match:
         # ገና SMS አልደረሰም — pending claim አድርጎ ያስቀምጠው (ልክ screenshot style)
