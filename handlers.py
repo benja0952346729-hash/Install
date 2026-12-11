@@ -514,7 +514,7 @@ async def _call_gemini_with_rotation(image_base64: str, prompt: str) -> str:
 
 # ሞዴሎች በተራ ይሞከራሉ (አንዱ 503/ስህተት ቢመልስ ቀጣዩ)። በRailway ተለዋዋጭ CLOUDFLARE_GEMMA_MODELS (በኮማ የተለዩ) መቀየር ይቻላል።
 # ሁሉም ምስል የሚያነቡ (vision) ናቸው። CLOUDFLARE_GEMMA_MODEL (አንድ ሞዴል) ከተቀመጠ ከሁሉም ፊት ይሞከራል።
-_DEFAULT_CF_MODELS = "@cf/google/gemma-3-12b-it"
+_DEFAULT_CF_MODELS = "@cf/meta/llama-4-scout-17b-16e-instruct,@cf/mistralai/mistral-small-3.1-24b-instruct,@cf/google/gemma-3-12b-it"
 CLOUDFLARE_GEMMA_MODELS = [m.strip() for m in os.environ.get("CLOUDFLARE_GEMMA_MODELS", _DEFAULT_CF_MODELS).split(",") if m.strip()]
 _single_cf_model = os.environ.get("CLOUDFLARE_GEMMA_MODEL", "").strip()
 if _single_cf_model:
@@ -570,6 +570,9 @@ _cf_lock = asyncio.Lock()
 _cf_index = 0
 CF_LIMIT_COOLDOWN = 15 * 60     # 429 / ነፃ ድርሻ ሲያልቅ
 CF_ERROR_COOLDOWN = 30          # ሌላ ስህተት ሲመጣ
+CF_MODEL_DENIED_COOLDOWN = 60 * 60   # 400/403/404/410 → ይህ ሞዴል ለዚህ account አይሠራም፤ ለ1 ሰዓት ይዘለላል
+CF_MODEL_ERROR_COOLDOWN = 30         # 5xx / timeout / ሌላ → ለ30 ሰከንድ ይዘለላል
+_cf_model_blocked_until = {}         # (account idx, model) -> ጊዜ
 
 
 async def _cf_pick_account(exclude=()):
@@ -621,7 +624,11 @@ async def _call_cloudflare_gemma(image_base64: str, prompt: str) -> str:
         try:
             url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/ai/v1/chat/completions"
             account_limited = False
+            tried_any_model = False
             for model in CLOUDFLARE_GEMMA_MODELS:
+                if _cf_model_blocked_until.get((idx, model), 0) > time.time():
+                    continue  # በቅርቡ ወድቋል/አይፈቀድም — ጊዜ አናጠፋም
+                tried_any_model = True
                 try:
                     payload = {
                         "model": model,
@@ -649,6 +656,8 @@ async def _call_cloudflare_gemma(image_base64: str, prompt: str) -> str:
                             logger.warning(f"⛔ [Cloudflare] Account {idx+1} የነፃ ድርሻ አልቋል ወይም ተከልክሏል (HTTP {res.status_code}, {model}) — ለ{CF_LIMIT_COOLDOWN//60} ደቂቃ አይጠቀምም | {body}")
                             break
                         # 503 / 5xx / 404 / 403 → ይህ ሞዴል ብቻ ችግር አለበት፤ ቀጣዩን ሞዴል ይሞክራል
+                        denied = res.status_code in (400, 403, 404, 410)
+                        _cf_model_blocked_until[(idx, model)] = time.time() + (CF_MODEL_DENIED_COOLDOWN if denied else CF_MODEL_ERROR_COOLDOWN)
                         logger.warning(f"⚠️ [Cloudflare] {model} HTTP {res.status_code} መለሰ — ቀጣዩን ሞዴል ይሞክራል | {body}")
                         continue
 
@@ -665,8 +674,11 @@ async def _call_cloudflare_gemma(image_base64: str, prompt: str) -> str:
                     return text
                 except Exception as e:
                     last_error = e
+                    _cf_model_blocked_until[(idx, model)] = time.time() + CF_MODEL_ERROR_COOLDOWN
                     logger.warning(f"⚠️ [Cloudflare] {model} ስህተት: {type(e).__name__}: {e} — ቀጣዩን ሞዴል ይሞክራል")
                     continue
+            if not tried_any_model and last_error is None:
+                last_error = RuntimeError("all models temporarily skipped")
             if not account_limited:
                 _cf_blocked_until[idx] = time.time() + CF_ERROR_COOLDOWN
         finally:
@@ -2333,17 +2345,4 @@ async def handle_winner_correction(bot, msg, previous_winners: list, settings: d
 
 # ============================================================
 # HELPERS
-# ============================================================
-
-async def download_image_as_base64(file_id: str) -> str:
-    async with httpx.AsyncClient(timeout=30) as client:
-        get_file_res = await client.get(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/getFile",
-            params={"file_id": file_id}
-        )
-        get_file_res.raise_for_status()
-        file_path = get_file_res.json()["result"]["file_path"]
-        file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
-        res = await client.get(file_url)
-        res.raise_for_status()
-        return base64.b64encode(res.content).decode("utf-8")
+# ==============================
