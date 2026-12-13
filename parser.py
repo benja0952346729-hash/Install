@@ -20,13 +20,16 @@ NON_NAME_WORDS = set([w.lower() for w in HALF_WORDS + FULL_WORDS + PRICE_PREFIX_
     "ያዛት", "yazat", "ያዛቸው", "yazachew",
     "ፃፍልኝ", "tsafligni", "መዝግብልኝ", "mezgibligni",
     "እና", "ena", "and", "ና", "na",
-    "በል", "ብለህ", "ብለሽ", "ብለው",
+    "በል", "ብለህ", "በለህ", "ብለሽ", "ብለው",
     "bel", "bleh", "blesh", "blew",
     "አርግ", "አርገው", "አድርግ", "አድርገው",
     "arig", "arigew", "argew", "adrg", "adrgew", "adrig", "adrigew",
     "yihun", "ይሁን", "ble", "ብለ",
     "say", "bil", "ብልህ", "blih",
 ]])
+
+# ከቁጥር በፊት ቢመጡም ስም የማይሆኑ ቃላት
+NOT_NAME_FIRST = {"ሁሉንም", "ሁሉም", "hulunm", "hulum", "ሰላም", "selam", "hi", "hello", "እሺ", "eshi", "ok"}
 
 NEBER_WORDS = {"ነበር", "ነበረ", "nebere", "neber"}
 
@@ -39,7 +42,7 @@ BOOKING_HELPER_WORDS = {
     "ፃፍልኝ", "tsafligni",
     "ወንድሜ", "wendme", "ቤተሰብ", "beteseb",
     "አርግ", "arig", "አድርግ", "adrig",
-    "ብለህ", "bleh", "ብለሽ", "blesh", "ብለ", "ble",
+    "ብለህ", "በለህ", "bleh", "ብለሽ", "blesh", "ብለ", "ble",
     "ወዳጄ", "wodaje",
 }
 
@@ -64,9 +67,13 @@ def _fuzzy_match(token, candidates):
     if len(tok_lower) < FUZZY_MIN_LEN:
         return False
     for cand in candidates:
-        if len(cand.lower()) < FUZZY_MIN_LEN:
+        cl = cand.lower()
+        if len(cl) < FUZZY_MIN_LEN:
             continue
-        if _fuzzy_ratio(tok_lower, cand.lower()) >= FUZZY_THRESHOLD:
+        # ረጅም ስም (alemu) አጭር ቃል (ale) እንዳይውጠው — የርዝመት ልዩነት ≤ 1
+        if abs(len(tok_lower) - len(cl)) > 1:
+            continue
+        if _fuzzy_ratio(tok_lower, cl) >= FUZZY_THRESHOLD:
             return True
     return False
 
@@ -375,6 +382,15 @@ def _is_not_booking_phrase_present(text: str) -> bool:
 # IS CLEAR PATTERN
 # ================================================================
 
+QUESTION_WORDS = {
+    "ማን", "ማነው", "ማንነው", "የማን", "የማነው", "ምን", "ምንድን", "ምንድነው", "የት", "ለምን", "እንዴት", "ስንት",
+    "የያዘው", "የያዘ", "ይዟል", "ያዘው", "ያዘ", "ተያዘ", "ክፍት", "ናቸው", "ነው", "ናት", "ነበር",
+    "man", "manew", "mannew", "yeman", "yemanew", "min", "minew", "yet", "lemin", "endet", "sint",
+    "yeyazew", "yeyaze", "yayaze", "yazew", "yaze", "teyaze", "kift", "nachew", "new", "neber",
+}
+def _is_question_word(w):
+    return w.strip().lower() in QUESTION_WORDS
+
 def _is_clear_booking_pattern(original, numbers, is_global_half, is_global_full, tokens):
     """
     True  → directly book (AI አያስፈልግም)
@@ -398,7 +414,12 @@ def _is_clear_booking_pattern(original, numbers, is_global_half, is_global_full,
     # ── 2+ ቃል ስም ካለ → AI ──────────────────────────────────────
     for _, _, name in numbers:
         if name and len(name.split()) >= 2:
-            return False
+            # 2-3 ቃል ስም (ለምሳሌ "አበበ ከበደ") እውነተኛ ስም ነው → AI አያስፈልግም።
+            # ጥያቄ/ዓረፍተ ነገር የሚመስል ከሆነ ብቻ AI ይጠራ።
+            if len(name.split()) > 3 or "?" in original or "፧" in original:
+                return False
+            if any(_is_question_word(w) for w in name.split()):
+                return False
 
     # ── half/full word ካለ → ቀሪው booking context ነው → clear ──
     has_type_word = any(
@@ -536,10 +557,11 @@ def parse_numbers(text, price_full=None, price_half=None):
                         if collected and _is_valid_name(collected):
                             name = collected
                             for idx in range(i + 2, last_idx + 1): skip_indices.add(idx)
-                elif not _is_non_name_word(nxt_lower) and nxt_lower not in NEBER_WORDS and name is None:
+                elif not _is_non_name_word(nxt_lower) and nxt_lower not in NEBER_WORDS and (name is None or name_from_token):
                     collected, last_idx = _collect_name(tokens, i + 1, skip_indices)
                     if collected and _is_valid_name(collected):
-                        name = collected
+                        # "10አበበ አየለ" - ከቁጥሩ ጋር የተጣበቀውን ስም ከቀጣዩ ጋር አጣምር
+                        name = f"{name} {collected}" if name else collected
                         for idx in range(i + 1, last_idx + 1): skip_indices.add(idx)
                         modifier, mod_idx = _scan_for_half_full(tokens, last_idx + 1, skip_indices)
                         if modifier == "half":
@@ -585,6 +607,52 @@ def parse_numbers(text, price_full=None, price_half=None):
         if only_idx == len(result) - 1:
             result = [(n, h, only_name) for n, h, _ in result]
 
+    # ── "tesfu 10": ከመጀመሪያው ቁጥር በፊት አንድ ቃል ብቻ ሲኖር ስም ነው ──
+    # ── ከቁጥር በፊት 2 ቃል ስም ("አበበ አየለ 10") → አንድ ስም ──
+    def _plain_name(w):
+        low = w.lower()
+        return (not re.search(r'\d', w) and not w.startswith("__") and _is_valid_name(w)
+                and not (_is_non_name_word(w) or _is_booking_helper(low) or _is_half_word(w)
+                         or _is_full_word(w) or _is_price_prefix(low) or _is_question_word(low)
+                         or low in NEBER_WORDS or low in NOT_NAME_FIRST
+                         or _is_not_booking_phrase_present(w)))
+    toks = tokens
+    if len(tokens) > 2 and _plain_name(tokens[0]) and _plain_name(tokens[1]):
+        toks = [f"{tokens[0]} {tokens[1]}"] + tokens[2:]
+
+    # ── "Tesfu ብለህ 10 ...": ከ"ብለህ" በፊት ያለው ቃል ስም ነው ──
+    lead, said = toks, False
+    say_words = {"ብለህ", "በለህ", "ብለሽ", "ብለው", "ብለ", "bleh", "blesh", "blew", "ble"}
+    if len(toks) > 2 and toks[1].lower() in say_words and re.match(r'^\d', toks[2]):
+        lead, said = [toks[0]] + toks[2:], True
+    # "ተስፉ ያዝ 10" → ስም None (የላኪው ቴሌግራም ስም)
+    elif len(toks) > 2 and toks[1].lower() in {"ያዝ", "yaz", "ፃፍ", "መዝግብ", "በል", "bel"} and re.match(r'^\d', toks[2]):
+        lead = [toks[0]] + toks[2:]
+
+    clear_tokens = toks
+    if len(lead) > 1 and not re.search(r'\d', lead[0]) and re.match(r'^\d', lead[1]) \
+            and not any(nm for _, _, nm in result):
+        first = lead[0].strip()
+        low = first.lower()
+        if (_is_valid_name(first)
+                and not (_is_non_name_word(first) or _is_booking_helper(low)
+                         or _is_half_word(first) or _is_full_word(first) or _is_price_prefix(low)
+                         or _is_question_word(low) or low in NEBER_WORDS or low in NOT_NAME_FIRST
+                         or _is_not_booking_phrase_present(first))):
+            # ትዕዛዝ ቃል ካለ (ያዝ/ቢል/በለህ...) ስሙ None ይሆናል → bot.py የላኪውን ቴሌግራም ስም ይጠቀማል
+            kin = {"ወንድሜ", "wendme", "ቤተሰብ", "beteseb", "ወዳጄ", "wodaje"}
+            if not said and any(_is_booking_helper(t) and t.lower() not in kin for t in toks[1:]):
+                clear_tokens = toks[1:]   # የፊቱ ቃል ወደ AI እንዳያስልክ
+            else:
+                result = [(n, h, first) for n, h, _ in result]
+                if said:
+                    clear_tokens = lead
+
+    # "ተስፉ 10 11 አየለ": ከኋላ ስም ካለ የፊቱ አንድ ቃል ወደ AI አያስልክም
+    if (len(lead) > 1 and not re.search(r'\d', lead[0]) and re.match(r'^\d', lead[1])
+            and any(nm for _, _, nm in result) and not _is_question_word(lead[0])):
+        clear_tokens = lead[1:]
+
     ambiguous = None; ambiguous_number = None
     if not is_global_half and not is_global_full and len(result) > 1:
         last_num, last_half, last_name = result[-1]
@@ -605,7 +673,7 @@ def parse_numbers(text, price_full=None, price_half=None):
         numbers=result,
         is_global_half=is_global_half,
         is_global_full=is_global_full,
-        tokens=tokens,
+        tokens=clear_tokens,
     )
 
     return {
