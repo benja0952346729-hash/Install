@@ -9,6 +9,7 @@ GLOBAL_FULL_WORDS = ["ሁሉንም በሙሉ", "ሁሉንም ሙሉ", "ሁሉም
 PRICE_PREFIX_WORDS = ["በ", "be", "bet", "b"]
 
 NON_NAME_WORDS = set([w.lower() for w in HALF_WORDS + FULL_WORDS + PRICE_PREFIX_WORDS + [
+    "በይ",
     "yaz", "yazligni", "ያዝ", "ፃፍ", "መዝግብ", "bel", "belaw", "በላቸው",
     "yaze", "yazat", "ble", "yibelachew", "yibelat",
     "awo", "aydelem", "yes", "no", "aha",
@@ -35,6 +36,7 @@ NEBER_WORDS = {"ነበር", "ነበረ", "nebere", "neber"}
 
 # ── booking helper words — clear booking context ──────────────
 BOOKING_HELPER_WORDS = {
+    "በይ",
     "ያዝ", "yaz", "ፃፍ", "tsaf", "መዝግብ", "mezgib",
     "ቢል", "bil", "በል", "bel", "say",
     "ያዛት", "yazat", "ያዛቸው", "yazachew",
@@ -622,11 +624,11 @@ def parse_numbers(text, price_full=None, price_half=None):
 
     # ── "Tesfu ብለህ 10 ...": ከ"ብለህ" በፊት ያለው ቃል ስም ነው ──
     lead, said = toks, False
-    say_words = {"ብለህ", "በለህ", "ብለሽ", "ብለው", "ብለ", "bleh", "blesh", "blew", "ble"}
+    say_words = {"በል", "bel", "በይ", "ብለህ", "በለህ", "ብለሽ", "ብለው", "ብለ", "bleh", "blesh", "blew", "ble"}
     if len(toks) > 2 and toks[1].lower() in say_words and re.match(r'^\d', toks[2]):
         lead, said = [toks[0]] + toks[2:], True
     # "ተስፉ ያዝ 10" → ስም None (የላኪው ቴሌግራም ስም)
-    elif len(toks) > 2 and toks[1].lower() in {"ያዝ", "yaz", "ፃፍ", "መዝግብ", "በል", "bel"} and re.match(r'^\d', toks[2]):
+    elif len(toks) > 2 and toks[1].lower() in {"ያዝ", "yaz", "ፃፍ", "መዝግብ"} and re.match(r'^\d', toks[2]):
         lead = [toks[0]] + toks[2:]
 
     clear_tokens = toks
