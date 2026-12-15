@@ -5,7 +5,7 @@ _BOLD_DIGITS = str.maketrans("0123456789", "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴
 
 def _pretty_list(title: str, labels: list) -> str:
     body = "\n\n".join(label.translate(_BOLD_DIGITS) for label in labels)
-    return f"✨ {title} ✨\n\n{body}\n\n🍀 መልካም ምርጫ 🙏"
+    return f"{title}\n\n{body}"
 
 
 def build_board(settings: dict, taken: dict, paid: dict = None) -> str:
