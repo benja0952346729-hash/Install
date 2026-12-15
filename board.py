@@ -1,5 +1,13 @@
 from parser import format_number
 
+_BOLD_DIGITS = str.maketrans("0123456789", "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵")
+
+
+def _pretty_list(title: str, labels: list) -> str:
+    body = "\n\n".join(label.translate(_BOLD_DIGITS) for label in labels)
+    return f"✨ {title} ✨\n\n{body}\n\n🍀 መልካም ምርጫ 🙏"
+
+
 def build_board(settings: dict, taken: dict, paid: dict = None) -> str:
     total = settings["total_numbers"]
     per_person = settings["numbers_per_person"]
@@ -146,7 +154,7 @@ def build_remaining(settings: dict, taken: dict) -> str:
     if full_count > 6:
         return None
 
-    lines = ["⚠️ ቀሪ ቁጥሮች!"]
+    lines = []
 
     if full_count <= 2:
         combined = sorted(set(full_open) | set(half_open))
@@ -157,7 +165,7 @@ def build_remaining(settings: dict, taken: dict) -> str:
         for num in sorted(full_open):
             lines.append(format_number(num))
 
-    return "\n".join(lines)
+    return _pretty_list("ቀሪ", lines)
 
 
 def count_remaining(settings: dict, taken: dict) -> int:
@@ -213,8 +221,8 @@ def build_warning(countdown_text: str = None) -> str:
 
 
 def build_nekay(unpaid: list) -> str:
-    lines = ["⚠️ ነቃይ!"]
+    lines = []
     for number, is_half in unpaid:
         label = format_number(number)
         lines.append(f"{label}+" if is_half else label)
-    return "\n".join(lines)
+    return _pretty_list("ነቃይ", lines)
