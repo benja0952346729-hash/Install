@@ -162,6 +162,8 @@ def _split_pure_numbers(s):
     return result if result else [s]
 
 def _chunk_digits(digits):
+    if digits == "100":   # 100 ቁጥር ነው (01 + 00 አይደለም — "00" ቁጥር የለም)
+        return ["100"]
     if len(digits) <= 2:
         return [f"0{digits}" if len(digits) == 1 else digits]
     chunks = []
