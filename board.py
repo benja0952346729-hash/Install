@@ -5,6 +5,9 @@ _BOLD_DIGITS = str.maketrans("0123456789", "𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴
 # ዙር ቁጥር በትልቅ keycap emoji (5️⃣) ይታያል — ለዓይን ግልጽ እንዲሆን
 _KEYCAPS = {str(d): f"{d}\ufe0f\u20e3" for d in range(10)}
 
+# ባነሩ ከላይና ከታች የሚያጌጥበት (ደማቅ 🅾 ካሬዎች)
+_BANNER_DECOR = "\U0001F17E\ufe0f" * 9
+
 try:
     from config import GROUP_ID as _DEFAULT_GROUP_ID
 except Exception:
@@ -23,9 +26,9 @@ def round_banner(group_id) -> str:
     day, number = info
     number_txt = "".join(_KEYCAPS.get(c, c) for c in str(number))
     return (
-        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"{_BANNER_DECOR}\n"
         f"📅 ዕለተ {day}    🔔 ዙር = {number_txt}\n"
-        "━━━━━━━━━━━━━━━━━━━━"
+        f"{_BANNER_DECOR}"
     )
 
 
@@ -51,12 +54,6 @@ def build_board(settings: dict, taken: dict, paid: dict = None) -> str:
         paid = {}
 
     lines = []
-
-    # FIX: ዕለት + ዙር ግልጽ ባነር በሰሌዳው ራስጌ
-    _banner = round_banner(settings.get("group_id"))
-    if _banner:
-        lines.append(_banner)
-        lines.append("")
 
     if game_rule:
         lines.append(game_rule)
@@ -108,6 +105,12 @@ def build_board(settings: dict, taken: dict, paid: dict = None) -> str:
 
     lines.append("─────────────────")
     lines.append(payment_info)
+
+    # FIX: ዕለት + ዙር ግልጽ ባነር ከሰሌዳው ታች (የአሸናፊ ሰሌዳው ባነር ከላይ እንደነበረ ነው)
+    _banner = round_banner(settings.get("group_id"))
+    if _banner:
+        lines.append("")
+        lines.append(_banner)
 
     return "\n".join(lines)
 
